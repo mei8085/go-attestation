@@ -231,6 +231,18 @@ func (d efiGUID) String() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", u[:4], u[4:6], u[6:8], d.Data4[:2], d.Data4[2:])
 }
 
+// Bytes returns the GUID in its canonical, on-the-wire 16 byte representation:
+// Data1, Data2 and Data3 are little-endian per the EFI_GUID definition, while
+// Data4 is a byte array and emitted as-is.
+func (d efiGUID) Bytes() [16]byte {
+	var b [16]byte
+	binary.LittleEndian.PutUint32(b[0:4], d.Data1)
+	binary.LittleEndian.PutUint16(b[4:6], d.Data2)
+	binary.LittleEndian.PutUint16(b[6:8], d.Data3)
+	copy(b[8:], d.Data4[:])
+	return b
+}
+
 // UEFIVariableDataHeader represents the leading fixed-size fields
 // within UEFI_VARIABLE_DATA.
 type UEFIVariableDataHeader struct {

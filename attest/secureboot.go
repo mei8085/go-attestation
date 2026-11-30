@@ -57,8 +57,33 @@ type SecurebootState struct {
 	// the execution of a binary after the separator.
 	PostSeparatorAuthority []x509.Certificate
 
+	// RegisteredVariables describes the trust material variables (such as PK,
+	// KEK, db and dbx) whose contents were measured into PCR 7 and therefore
+	// registered with the firmware. These describe what was available to the
+	// firmware, not what was actually used to authorize anything during this
+	// boot: a registered key is evidence of enrollment, not of use.
+	RegisteredVariables []RegisteredVariable
+
+	// BootAuthorities describes the authorizations that were actually used to
+	// validate images during boot, one entry per certificate carried by an
+	// EV_EFI_VARIABLE_AUTHORITY event. Each entry is traced to the EFI
+	// variable named by the event and to its position relative to the PCR 7
+	// separator. Where the measured log supports it, the authorization is also
+	// linked back to the trust store variable in which its certificate or
+	// hash was registered; where no such basis exists, the link is reported as
+	// unknown rather than inferred.
+	//
+	// BootAuthorities is therefore the correct field to use when reconstructing
+	// which trust material authorized this boot. The key slices above describe
+	// the full registered trust stores and must not be treated as having all
+	// been used.
+	BootAuthorities []BootAuthority
+
 	// DriverLoadSourceHints describes the origin of boot services drivers.
-	// This data is not tamper-proof and must only be used as a hint.
+	// This data is not tamper-proof and must only be used as a hint. It does
+	// not establish anything about the cryptographic authorization of a driver
+	// and must not be promoted into an authentication conclusion; see
+	// BootAuthorities for the measured authorization evidence.
 	DriverLoadSourceHints []DriverLoadSource
 
 	// DMAProtectionDisabled is true if the platform reports during boot that
@@ -104,6 +129,13 @@ func ParseSecurebootState(events []Event) (*SecurebootState, error) {
 		seenAuthority  bool
 		seenVars       = map[string]bool{}
 		driverSources  [][]internal.EFIDevicePathElement
+
+		// registered indexes the contents of each measured trust store
+		// variable, keyed by the identity of the EFI variable carrying it
+		// (vendor GUID plus Unicode name). The index is what allows an
+		// authorization event to be traced back to the trust store in which
+		// its material was registered.
+		registered = map[UEFIVariable]*registeredTrustMaterial{}
 	)
 
 	for _, e := range events {
@@ -186,6 +218,23 @@ func ParseSecurebootState(events []Event) (*SecurebootState, error) {
 					}
 				}
 
+				// Record the registered trust material and index it so that
+				// authorization events can be linked back to the exact
+				// variable in which their certificate or hash was enrolled.
+				if v.VarName() == "PK" || v.VarName() == "KEK" ||
+					v.VarName() == "db" || v.VarName() == "dbx" {
+					material, err := trustMaterialFromVariable(v)
+					if err != nil {
+						return nil, fmt.Errorf("event %d: failed indexing trust store %q: %v", e.sequence, v.VarName(), err)
+					}
+					registered[material.variable] = material
+					out.RegisteredVariables = append(out.RegisteredVariables, RegisteredVariable{
+						Variable:     material.variable,
+						Certificates: material.certificates,
+						Hashes:       material.hashes,
+					})
+				}
+
 			case internal.EFIVariableAuthority:
 				v, err := internal.ParseUEFIVariableData(e.Data)
 				if err != nil {
@@ -211,10 +260,39 @@ func ParseSecurebootState(events []Event) (*SecurebootState, error) {
 				if digestVerify != nil {
 					return nil, fmt.Errorf("invalid digest for authority on event %d: %v", e.sequence, digestVerify)
 				}
+
+				stage := BootStagePostSeparator
 				if !seenSeparator7 {
-					out.PreSeparatorAuthority = append(out.PreSeparatorAuthority, a.Certs...)
-				} else {
-					out.PostSeparatorAuthority = append(out.PostSeparatorAuthority, a.Certs...)
+					stage = BootStagePreSeparator
+				}
+				sourceVariable := UEFIVariable{
+					GUID: EFIGUID(v.Header.VariableName.Bytes()),
+					Name: v.VarName(),
+				}
+				// The registered trust store is keyed by the same EFI variable
+				// identity that the firmware names in the authority event. A
+				// match here is evidence-based; without one, the link remains
+				// unknown rather than being guessed from names or subjects.
+				material, isRegistered := registered[sourceVariable]
+
+				for i := range a.Certs {
+					cert := a.Certs[i]
+					if !seenSeparator7 {
+						out.PreSeparatorAuthority = append(out.PreSeparatorAuthority, cert)
+					} else {
+						out.PostSeparatorAuthority = append(out.PostSeparatorAuthority, cert)
+					}
+
+					link := TrustStoreLink{Strength: TrustStoreLinkUnknown}
+					if isRegistered {
+						link = material.link(cert)
+					}
+					out.BootAuthorities = append(out.BootAuthorities, BootAuthority{
+						Certificate:    &cert,
+						Stage:          stage,
+						SourceVariable: sourceVariable,
+						TrustStore:     link,
+					})
 				}
 
 			default:
