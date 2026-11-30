@@ -591,6 +591,12 @@ func ParseEventLog(measurementLog []byte) (*EventLog, error) {
 }
 
 type specIDEvent struct {
+	// Fields carried over from the TCG_EfiSpecIDEventStruct header, kept so a
+	// combined log can restate the platform's declared profile.
+	platformClass uint32
+	uintnSize     uint8
+	vendorInfo    []byte
+
 	algs []specAlgSize
 }
 
@@ -678,7 +684,16 @@ func parseSpecIDEvent(b []byte) (*specIDEvent, error) {
 	if r.Len() != int(vendorInfoSize) {
 		return nil, fmt.Errorf("reading vendor info, expected %d remaining bytes, got %d", vendorInfoSize, r.Len())
 	}
-	return &e, nil
+	vendorInfo := make([]byte, vendorInfoSize)
+	if _, err := io.ReadFull(r, vendorInfo); err != nil {
+		return nil, fmt.Errorf("reading vendor info: %v", err)
+	}
+	return &specIDEvent{
+		platformClass: header.PlatformClass,
+		uintnSize:     header.UintnSize,
+		vendorInfo:    vendorInfo,
+		algs:          e.algs,
+	}, nil
 }
 
 type digest struct {
