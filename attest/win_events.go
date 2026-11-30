@@ -168,7 +168,18 @@ type WinEvents struct {
 	BootCount uint64
 	// LoadedModules contains authenticode hashes for binaries which
 	// were loaded during boot.
+	//
+	// A module can be loaded more than once during boot, so an entry may
+	// describe several loads that share an authenticode hash: its fields can
+	// come from more than one measurement. LoadedModules is retained as a
+	// digest-keyed aggregate; use ImageLoads when the evidence for each
+	// individual load is required.
 	LoadedModules map[string]WinModuleLoad
+	// ImageLoads reports the individual image load measurements recorded
+	// during boot, in boot order. Each entry describes exactly one load
+	// event, and its fields are never combined with those of another load,
+	// even when both loads measured an image with the same authenticode hash.
+	ImageLoads []WinImageLoad
 	// ELAM describes the configuration of each Early Launch AntiMalware driver,
 	// for each AV Vendor key.
 	ELAM map[string]WinELAM
@@ -222,6 +233,137 @@ type WinModuleLoad struct {
 	AuthoritySerial []byte
 	// AuthoritySHA1 is the SHA1 hash of the certificate thumbprint.
 	AuthoritySHA1 []byte
+}
+
+// WinImageLoadField identifies one field of a single image load measurement.
+// It is used as a bit set to report which fields a particular measurement
+// carried.
+type WinImageLoadField uint16
+
+// Fields which a single image load measurement may carry.
+const (
+	WinImageLoadFilePath WinImageLoadField = 1 << iota
+	WinImageLoadImageBase
+	WinImageLoadImageSize
+	WinImageLoadAuthenticodeHash
+	WinImageLoadHashAlgorithm
+	WinImageLoadImageValidated
+	WinImageLoadAuthorityIssuer
+	WinImageLoadAuthorityPublisher
+	WinImageLoadAuthoritySerial
+	WinImageLoadAuthoritySHA1
+)
+
+var winImageLoadFieldNames = []struct {
+	field WinImageLoadField
+	name  string
+}{
+	{WinImageLoadFilePath, "file path"},
+	{WinImageLoadImageBase, "image base"},
+	{WinImageLoadImageSize, "image size"},
+	{WinImageLoadAuthenticodeHash, "authenticode hash"},
+	{WinImageLoadHashAlgorithm, "hash algorithm"},
+	{WinImageLoadImageValidated, "image validated"},
+	{WinImageLoadAuthorityIssuer, "authority issuer"},
+	{WinImageLoadAuthorityPublisher, "authority publisher"},
+	{WinImageLoadAuthoritySerial, "authority serial"},
+	{WinImageLoadAuthoritySHA1, "authority SHA1 thumbprint"},
+}
+
+// Has reports whether the load measurement carried the given field.
+func (f WinImageLoadField) Has(field WinImageLoadField) bool {
+	return f&field != 0
+}
+
+// String returns a human-readable list of the fields present in the set.
+func (f WinImageLoadField) String() string {
+	if f == 0 {
+		return "none"
+	}
+	var names []string
+	for _, n := range winImageLoadFieldNames {
+		if f.Has(n.field) {
+			names = append(names, n.name)
+		}
+	}
+	return strings.Join(names, "|")
+}
+
+// WinImageLoad describes a single image load measurement recorded in the
+// Windows boot measurement log.
+//
+// Windows records a Loaded Module Aggregation (LMA) event for each image load
+// measurement. The same image can be loaded several times during a boot, and a
+// single load can be measured into more than one PCR, so a matching
+// authenticode hash does not identify a load: a digest is shared by unrelated
+// load measurements. Each WinImageLoad therefore describes exactly one LMA
+// record, and the fields of one record are never combined with the fields of
+// another, even when the records carry the same authenticode hash.
+//
+// Use Measured to tell which fields a record actually carried, and Complete to
+// check whether the path, address and authenticode hash relationship was
+// measured as a unit. A record which lacks any of these fields is incomplete
+// evidence: the missing values are reported as absent rather than being filled
+// in from a different measurement.
+//
+// WinEvents.ImageLoads reports these records in boot order. The digest-keyed
+// aggregate remains available in WinEvents.LoadedModules.
+type WinImageLoad struct {
+	// FilePath is the path from which the image was loaded, when measured.
+	FilePath string
+	// ImageBase is the address at which the image was loaded, when measured.
+	// Use Measured to distinguish an absent address from address 0.
+	ImageBase uint64
+	// AuthenticodeHash is the authenticode hash of the image, when measured.
+	AuthenticodeHash []byte
+	// ImageSize is the size of the image in bytes, when measured. Use Measured
+	// to distinguish an absent size from size 0.
+	ImageSize uint64
+	// HashAlgorithm is the algorithm used for AuthenticodeHash, when measured.
+	// Use Measured to distinguish an absent algorithm from the zero value.
+	HashAlgorithm WinCSPAlg
+	// ImageValidated reports whether the post-boot loader validated the image,
+	// when measured. Use Measured to distinguish an absent value from false.
+	ImageValidated bool
+	// AuthorityIssuer identifies the issuer of the certificate which certifies
+	// the signature on this image, when measured.
+	AuthorityIssuer string
+	// AuthorityPublisher identifies the publisher of the certificate which
+	// certifies the signature on this image, when measured.
+	AuthorityPublisher string
+	// AuthoritySerial contains the serial of the certificate certifying this
+	// image, when measured.
+	AuthoritySerial []byte
+	// AuthoritySHA1 is the SHA1 hash of the certificate thumbprint, when
+	// measured.
+	AuthoritySHA1 []byte
+
+	// PCRIndex is the PCR into which this load was measured: 12 for the
+	// pre-WBCL early boot events or 13 for the post-WBCL events. Windows
+	// measures some loads into both PCRs as separate records, so two records
+	// with the same fields but different PCRIndex are distinct measurements.
+	PCRIndex int
+
+	// Measured reports which fields this load measurement carried.
+	Measured WinImageLoadField
+}
+
+// Has reports whether the load measurement carried the given field.
+func (l WinImageLoad) Has(field WinImageLoadField) bool {
+	return l.Measured.Has(field)
+}
+
+// Complete reports whether the load measurement carried the image path, image
+// base and authenticode hash together, in this single record. A complete
+// record ties the path and address of one load to the digest measured for it.
+//
+// A record which is not complete may still be valid evidence, but its missing
+// fields were not measured alongside the fields it does carry. They are not
+// borrowed from another record, even one with the same authenticode hash.
+func (l WinImageLoad) Complete() bool {
+	return l.Has(WinImageLoadFilePath) &&
+		l.Has(WinImageLoadImageBase) &&
+		l.Has(WinImageLoadAuthenticodeHash)
 }
 
 // WinELAM describes the configuration of an Early Launch AntiMalware driver.
@@ -576,20 +718,14 @@ func (w *WinEvents) parseAuthenticodeHash(header microsoftEventHeader, r *io.Lim
 	return data, nil
 }
 
-func (w *WinEvents) readLoadedModuleAggregation(rdr *io.LimitedReader, header microsoftEventHeader) error {
+func (w *WinEvents) readLoadedModuleAggregation(rdr *io.LimitedReader, header microsoftEventHeader, pcr int) error {
 	if int64(header.Size) > rdr.N {
 		return fmt.Errorf("LMA event data (%d bytes) larger than remaining capacity (%d bytes)", header.Size, rdr.N)
 	}
 
 	var (
-		r                   = &io.LimitedReader{R: rdr, N: int64(header.Size)}
-		codeHash            []byte
-		imgBase, imgSize    uint64
-		fPath               string
-		algID               WinCSPAlg
-		imgValidated        bool
-		aIssuer, aPublisher string
-		aSerial, aSHA1      []byte
+		r    = &io.LimitedReader{R: rdr, N: int64(header.Size)}
+		load = WinImageLoad{PCRIndex: pcr}
 	)
 
 	for r.N > 0 {
@@ -604,75 +740,85 @@ func (w *WinEvents) readLoadedModuleAggregation(rdr *io.LimitedReader, header mi
 		var err error
 		switch h.Type {
 		case imageBase:
-			if imgBase != 0 {
+			if load.Has(WinImageLoadImageBase) {
 				return errors.New("duplicate image base data in LMA event")
 			}
-			if imgBase, err = w.parseImageBase(h, r); err != nil {
+			if load.ImageBase, err = w.parseImageBase(h, r); err != nil {
 				return err
 			}
+			load.Measured |= WinImageLoadImageBase
 		case authenticodeHash:
-			if codeHash != nil {
+			if load.Has(WinImageLoadAuthenticodeHash) {
 				return errors.New("duplicate authenticode hash structure in LMA event")
 			}
-			if codeHash, err = w.parseAuthenticodeHash(h, r); err != nil {
+			if load.AuthenticodeHash, err = w.parseAuthenticodeHash(h, r); err != nil {
 				return err
 			}
+			load.Measured |= WinImageLoadAuthenticodeHash
 		case filePath:
-			if fPath != "" {
+			if load.Has(WinImageLoadFilePath) {
 				return errors.New("duplicate file path in LMA event")
 			}
-			if fPath, err = w.parseUTF16(h, r); err != nil {
+			if load.FilePath, err = w.parseUTF16(h, r); err != nil {
 				return err
 			}
+			load.Measured |= WinImageLoadFilePath
 		case imageSize:
-			if imgSize != 0 {
+			if load.Has(WinImageLoadImageSize) {
 				return errors.New("duplicate image size in LMA event")
 			}
-			if imgSize, err = w.readUint64(h, r); err != nil {
+			if load.ImageSize, err = w.readUint64(h, r); err != nil {
 				return err
 			}
+			load.Measured |= WinImageLoadImageSize
 		case hashAlgorithmID:
-			if algID != 0 {
+			if load.Has(WinImageLoadHashAlgorithm) {
 				return errors.New("duplicate hash algorithm ID in LMA event")
 			}
-			if algID, err = w.parseHashAlgID(h, r); err != nil {
+			if load.HashAlgorithm, err = w.parseHashAlgID(h, r); err != nil {
 				return err
 			}
+			load.Measured |= WinImageLoadHashAlgorithm
 		case imageValidated:
-			if imgValidated {
+			if load.Has(WinImageLoadImageValidated) {
 				return errors.New("duplicate image validated field in LMA event")
 			}
-			if imgValidated, err = w.parseImageValidated(h, r); err != nil {
+			if load.ImageValidated, err = w.parseImageValidated(h, r); err != nil {
 				return err
 			}
+			load.Measured |= WinImageLoadImageValidated
 		case authorityIssuer:
-			if aIssuer != "" {
+			if load.Has(WinImageLoadAuthorityIssuer) {
 				return errors.New("duplicate authority issuer in LMA event")
 			}
-			if aIssuer, err = w.parseUTF16(h, r); err != nil {
+			if load.AuthorityIssuer, err = w.parseUTF16(h, r); err != nil {
 				return err
 			}
+			load.Measured |= WinImageLoadAuthorityIssuer
 		case authorityPublisher:
-			if aPublisher != "" {
+			if load.Has(WinImageLoadAuthorityPublisher) {
 				return errors.New("duplicate authority publisher in LMA event")
 			}
-			if aPublisher, err = w.parseUTF16(h, r); err != nil {
+			if load.AuthorityPublisher, err = w.parseUTF16(h, r); err != nil {
 				return err
 			}
+			load.Measured |= WinImageLoadAuthorityPublisher
 		case authoritySerial:
-			if aSerial != nil {
+			if load.Has(WinImageLoadAuthoritySerial) {
 				return errors.New("duplicate authority serial in LMA event")
 			}
-			if aSerial, err = w.parseAuthoritySerial(h, r); err != nil {
+			if load.AuthoritySerial, err = w.parseAuthoritySerial(h, r); err != nil {
 				return err
 			}
+			load.Measured |= WinImageLoadAuthoritySerial
 		case authoritySHA1Thumbprint:
-			if aSHA1 != nil {
+			if load.Has(WinImageLoadAuthoritySHA1) {
 				return errors.New("duplicate authority SHA1 thumbprint in LMA event")
 			}
-			if aSHA1, err = w.parseAuthoritySHA1(h, r); err != nil {
+			if load.AuthoritySHA1, err = w.parseAuthoritySHA1(h, r); err != nil {
 				return err
 			}
+			load.Measured |= WinImageLoadAuthoritySHA1
 		case moduleSVN:
 			// Ignore - consume value.
 			if int64(h.Size) > r.N {
@@ -687,27 +833,53 @@ func (w *WinEvents) readLoadedModuleAggregation(rdr *io.LimitedReader, header mi
 		}
 	}
 
-	var iBase []uint64
-	if imgBase != 0 {
-		iBase = []uint64{imgBase}
-	}
+	w.addImageLoad(load)
+	return nil
+}
 
+// addImageLoad records one image load measurement, and folds it into the
+// digest-keyed aggregate of loaded modules.
+//
+// The per-load record keeps only the fields this measurement carried. Fields
+// from other measurements of the same authenticode hash are deliberately not
+// copied in: a shared digest does not establish that two records describe the
+// same load.
+func (w *WinEvents) addImageLoad(load WinImageLoad) {
+	// Copy the variable-length fields so the per-load record is independent
+	// of the aggregate entry and of any buffer reused by future parsing.
+	load.AuthenticodeHash = cloneBytes(load.AuthenticodeHash)
+	load.AuthoritySerial = cloneBytes(load.AuthoritySerial)
+	load.AuthoritySHA1 = cloneBytes(load.AuthoritySHA1)
+	w.ImageLoads = append(w.ImageLoads, load)
+
+	// The aggregate query predates per-load reporting and keys modules by
+	// authenticode hash. It is retained unchanged so existing callers keep
+	// working, including its merging of every address measured for a hash.
 	l := WinModuleLoad{
-		FilePath:           fPath,
-		AuthenticodeHash:   codeHash,
-		ImageBase:          iBase,
-		ImageSize:          imgSize,
-		ImageValidated:     imgValidated,
-		HashAlgorithm:      algID,
-		AuthorityIssuer:    aIssuer,
-		AuthorityPublisher: aPublisher,
-		AuthoritySerial:    aSerial,
-		AuthoritySHA1:      aSHA1,
+		FilePath:           load.FilePath,
+		AuthenticodeHash:   cloneBytes(load.AuthenticodeHash),
+		ImageSize:          load.ImageSize,
+		ImageValidated:     load.ImageValidated,
+		HashAlgorithm:      load.HashAlgorithm,
+		AuthorityIssuer:    load.AuthorityIssuer,
+		AuthorityPublisher: load.AuthorityPublisher,
+		AuthoritySerial:    cloneBytes(load.AuthoritySerial),
+		AuthoritySHA1:      cloneBytes(load.AuthoritySHA1),
+	}
+	if load.Has(WinImageLoadImageBase) && load.ImageBase != 0 {
+		l.ImageBase = []uint64{load.ImageBase}
 	}
 	hashHex := hex.EncodeToString(l.AuthenticodeHash)
 	l.ImageBase = append(l.ImageBase, w.LoadedModules[hashHex].ImageBase...)
 	w.LoadedModules[hashHex] = l
-	return nil
+}
+
+// cloneBytes returns a copy of b, preserving nil.
+func cloneBytes(b []byte) []byte {
+	if b == nil {
+		return nil
+	}
+	return append([]byte(nil), b...)
 }
 
 // parseUTF16 decodes data representing a UTF16 string. It is assumed the
@@ -813,7 +985,7 @@ func (w *WinEvents) readSIPAEvent(r *io.LimitedReader, pcr int) error {
 	case elamAggregation:
 		return w.readELAMAggregation(r, header, 0)
 	case loadedModuleAggregation:
-		return w.readLoadedModuleAggregation(r, header)
+		return w.readLoadedModuleAggregation(r, header, pcr)
 	case bootCounter:
 		return w.readBootCounter(header, r)
 	case bitlockerUnlock:

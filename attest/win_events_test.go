@@ -149,8 +149,14 @@ func TestParseWinEvents(t *testing.T) {
 		}
 	}
 
-	if diff := cmp.Diff(winState, want, cmpopts.IgnoreUnexported(WinEvents{})); diff != "" {
+	// ImageLoads is reported per load and is covered by
+	// TestParseWinEventsImageLoads; this test checks the aggregate view.
+	if diff := cmp.Diff(winState, want, cmpopts.IgnoreUnexported(WinEvents{}), cmpopts.IgnoreFields(WinEvents{}, "ImageLoads")); diff != "" {
 		t.Errorf("Unexpected WinEvents (+got, -want):\n%s", diff)
+	}
+
+	if len(winState.ImageLoads) == 0 {
+		t.Error("ImageLoads is empty, want one record per load measurement")
 	}
 }
 
